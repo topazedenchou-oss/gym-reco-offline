@@ -1,0 +1,14 @@
+# Dépendances et builds
+node_modules/
+**/node_modules/
+frontend/dist/
+
+# Variables d'environnement locales
+.env
+**/.env
+
+# Journaux et fichiers système
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

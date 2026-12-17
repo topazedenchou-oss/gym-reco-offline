@@ -23,3 +23,5 @@ Bienvenue dans la documentation technique et fonctionnelle de **GymReco Offline*
 5. [05 — Recommandations d'Utilisation (Enrôlement & Détection)](05-RECOMMANDATIONS-UTILISATION.md)
    - Bonnes pratiques pour les 3 captures d'enrôlement (angles, qualité, consentement, sync)
    - Conditions optimales de détection en vidéo locale et webcam (distance, éclairage, réglage des seuils `match_threshold` et `liveness_threshold`)
+6. [06 — Module `camera-detection/` (Surveillance Usine, Drone & Camions)](06-MODULE-CAMERA-DETECTION.md)
+   - Base `factory_surveillance_db`, déduplication & « Meilleure Capture », caméra spéciale `CAM-PORTAIL-BAS` (Date & Immatriculation uniquement) et remarques techniques jour/nuit

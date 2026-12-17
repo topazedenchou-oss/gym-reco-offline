@@ -124,7 +124,7 @@ export default function EnrollPage() {
         return;
       }
 
-      const det = await engineRef.current.detectImageSource(source);
+      const det = await engineRef.current.detectImageSource(source, { maxWidth: 640 });
       if (!det.faceFound || !det.embedding) {
         setFeedback({
           type: 'error',

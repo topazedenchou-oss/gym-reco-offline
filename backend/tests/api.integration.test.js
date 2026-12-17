@@ -74,6 +74,28 @@ describe('API integration with gym_reco_db', () => {
     expect(spoofRes.status).toBe(200);
     expect(spoofRes.body.allowed).toBe(false);
     expect(spoofRes.body.recognition_status).toBe('denied_spoof');
+
+    const unknownVec = Array.from({ length: 16 }, (_, idx) => (idx === 15 ? 0.99 : 0.01));
+    const batchRes = await request(app).post('/api/access/identify-batch').send({
+      processing_ms: 140,
+      faces: [
+        { embedding: unknownVec, liveness_score: 0.9, box: [10, 10, 50, 50] },
+        { embedding: vector, liveness_score: 0.93, box: [100, 20, 60, 60] },
+      ],
+    });
+    expect(batchRes.status).toBe(200);
+    expect(batchRes.body.results).toHaveLength(2);
+    expect(batchRes.body.results[0].recognition_status).toBe('denied_unknown');
+    expect(batchRes.body.results[1].recognition_status).toBe('granted');
+    expect(batchRes.body.results[1].member.member_code).toBe('MBR-TEST-999');
+
+    const galleryRes = await request(app).get('/api/access/gallery');
+    expect(galleryRes.status).toBe(200);
+    expect(galleryRes.body.members.some((m) => m.member_code === 'MBR-TEST-999')).toBe(true);
+    expect(galleryRes.body.members.some((m) => m.member_code === 'MBR-004')).toBe(false);
+    expect(
+      galleryRes.body.candidates.some((c) => c.member_id === createdMemberId)
+    ).toBe(true);
   });
 
   it('rejects embedding storage when member has no biometric consent', async () => {

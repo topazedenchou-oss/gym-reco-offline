@@ -12,28 +12,44 @@ async function initEngine() {
     modelBasePath: '/models/',
     cacheModels: true,
     validateModels: false,
+    cacheSensitivity: 0,
     debug: false,
     async: true,
     warmup: 'none',
     filter: {
-      enabled: true,
-      equalization: false,
-      autoBrightness: true,
+      enabled: false,
     },
     face: {
       enabled: true,
       detector: {
         enabled: true,
-        rotation: false,
-        maxDetected: 1,
-        minConfidence: 0.55,
+        rotation: true,
+        maxDetected: 10,
+        minConfidence: 0.35,
+        minSize: 20,
+        iouThreshold: 0.25,
+        skipFrames: 0,
+        skipTime: 0,
       },
-      mesh: { enabled: true },
+      mesh: { enabled: false },
       iris: { enabled: false },
       emotion: { enabled: false },
-      description: { enabled: true },
-      antispoof: { enabled: true },
-      liveness: { enabled: true },
+      description: {
+        enabled: true,
+        skipFrames: 0,
+        skipTime: 0,
+        minConfidence: 0.1,
+      },
+      antispoof: {
+        enabled: true,
+        skipFrames: 0,
+        skipTime: 0,
+      },
+      liveness: {
+        enabled: true,
+        skipFrames: 0,
+        skipTime: 0,
+      },
     },
     body: { enabled: false },
     hand: { enabled: false },
@@ -46,8 +62,34 @@ async function initEngine() {
   ready = true;
 }
 
+function serializeFace(face, scaleX = 1, scaleY = 1) {
+  const real = typeof face.real === 'number' ? face.real : 1;
+  const live = typeof face.live === 'number' ? face.live : 1;
+  const combinedLiveness = Number(Math.min(real, live).toFixed(4));
+  const rawBox = face.box || [0, 0, 0, 0];
+
+  return {
+    box: [
+      Math.round(rawBox[0] * scaleX),
+      Math.round(rawBox[1] * scaleY),
+      Math.round(rawBox[2] * scaleX),
+      Math.round(rawBox[3] * scaleY),
+    ],
+    score: Number(
+      (face.faceScore && face.faceScore > 0
+        ? face.faceScore
+        : face.score || face.boxScore || 0
+      ).toFixed(4)
+    ),
+    realScore: Number(real.toFixed(4)),
+    liveScore: Number(live.toFixed(4)),
+    combinedLiveness,
+    embedding: face.embedding ? Array.from(face.embedding) : null,
+  };
+}
+
 self.onmessage = async (event) => {
-  const { type, id, bitmap } = event.data || {};
+  const { type, id, bitmap, scaleX = 1, scaleY = 1 } = event.data || {};
 
   if (type === 'init') {
     try {
@@ -73,34 +115,18 @@ self.onmessage = async (event) => {
       if (!ready) await initEngine();
       const result = await human.detect(bitmap);
       const processingMs = Math.round(performance.now() - start);
-      const face = result?.face?.[0] || null;
+      const faces = (result?.face || []).map((f) => serializeFace(f, scaleX, scaleY));
+      const primary = faces[0] || null;
 
-      let payload = {
+      self.postMessage({
         type: 'detect:done',
         id,
         processingMs,
         backend: human.tf?.getBackend?.() || 'wasm',
-        faceFound: false,
-      };
-
-      if (face) {
-        const real = typeof face.real === 'number' ? face.real : 1;
-        const live = typeof face.live === 'number' ? face.live : 1;
-        const combinedLiveness = Number(Math.min(real, live).toFixed(4));
-
-        payload = {
-          ...payload,
-          faceFound: true,
-          box: face.box,
-          score: Number((face.faceScore ?? face.boxScore ?? 0).toFixed(4)),
-          realScore: Number(real.toFixed(4)),
-          liveScore: Number(live.toFixed(4)),
-          combinedLiveness,
-          embedding: face.embedding ? Array.from(face.embedding) : null,
-        };
-      }
-
-      self.postMessage(payload);
+        faceFound: faces.length > 0,
+        faces,
+        ...(primary || {}),
+      });
     } catch (err) {
       self.postMessage({
         type: 'error',

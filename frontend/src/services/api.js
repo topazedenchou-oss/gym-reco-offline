@@ -29,8 +29,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ embeddings }),
     }),
+  getGallery: () => apiRequest('/access/gallery'),
   identifyFace: (payload) =>
     apiRequest('/access/identify', { method: 'POST', body: JSON.stringify(payload) }),
+  identifyBatch: (payload) =>
+    apiRequest('/access/identify-batch', { method: 'POST', body: JSON.stringify(payload) }),
   getAccessLogs: (limit = 50, status = '') => {
     const qs = new URLSearchParams({ limit: String(limit) });
     if (status) qs.set('status', status);

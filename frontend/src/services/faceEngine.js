@@ -41,15 +41,35 @@ export class OfflineFaceEngine {
   }
 
   /**
-   * Detects face and extracts embedding from a video, image, or canvas element.
+   * Detects faces and extracts embeddings from a video, image, or canvas element.
+   * Downscales large frames before Wasm tensor upload to minimize CPU latency.
    * @param {HTMLVideoElement | HTMLImageElement | HTMLCanvasElement} source
+   * @param {{ maxWidth?: number }} [options]
    */
-  async detectImageSource(source) {
+  async detectImageSource(source, options = {}) {
     if (!this.worker) {
       await this.init();
     }
-    const bitmap = await createImageBitmap(source);
-    return this._send('detect', { bitmap }, [bitmap]);
+
+    const maxWidth = options.maxWidth ?? 480;
+    const srcW = source.videoWidth || source.naturalWidth || source.width || maxWidth;
+    const srcH = source.videoHeight || source.naturalHeight || source.height || 360;
+    const ratio = maxWidth > 0 && srcW > maxWidth ? maxWidth / srcW : 1;
+    const targetW = Math.max(1, Math.round(srcW * ratio));
+    const targetH = Math.max(1, Math.round(srcH * ratio));
+    const scaleX = srcW / targetW;
+    const scaleY = srcH / targetH;
+
+    const bitmap =
+      ratio < 1
+        ? await createImageBitmap(source, {
+            resizeWidth: targetW,
+            resizeHeight: targetH,
+            resizeQuality: 'low',
+          })
+        : await createImageBitmap(source);
+
+    return this._send('detect', { bitmap, scaleX, scaleY }, [bitmap]);
   }
 
   async detectVideoFrame(videoEl) {

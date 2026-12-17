@@ -20,3 +20,6 @@ Bienvenue dans la documentation technique et fonctionnelle de **GymReco Offline*
    - Présentation des onglets **Borne Accueil**, **Enrôlement** et **Tableau de bord**
    - Modes de test **Photo test**, **Vidéo locale** et **Webcam**
    - Protocole de recette complet et liens vers [PROTOCOLE_TEST_INTERFACES.md](../docs/PROTOCOLE_TEST_INTERFACES.md)
+5. [05 — Recommandations d'Utilisation (Enrôlement & Détection)](05-RECOMMANDATIONS-UTILISATION.md)
+   - Bonnes pratiques pour les 3 captures d'enrôlement (angles, qualité, consentement, sync)
+   - Conditions optimales de détection en vidéo locale et webcam (distance, éclairage, réglage des seuils `match_threshold` et `liveness_threshold`)

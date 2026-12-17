@@ -8,9 +8,154 @@ import {
 import { getSystemSettings } from '../services/settingsService.js';
 
 const router = Router();
+const lastLogTimestamps = new Map();
+
+async function resolveKioskId(kioskCode) {
+  const [kiosks] = await pool.query(
+    'SELECT id FROM kiosk_devices WHERE device_code = ? AND is_active = 1 LIMIT 1',
+    [kioskCode]
+  );
+  const kioskId = kiosks.length > 0 ? kiosks[0].id : null;
+  if (kioskId) {
+    await pool.query('UPDATE kiosk_devices SET last_seen_at = NOW() WHERE id = ?', [kioskId]);
+  }
+  return kioskId;
+}
+
+async function loadActiveCandidates() {
+  const [candidates] = await pool.query(
+    `SELECT fe.member_id, fe.embedding_vector
+     FROM face_embeddings fe
+     INNER JOIN members m ON m.id = fe.member_id
+     WHERE m.biometric_consent = 1`
+  );
+  return candidates;
+}
+
+async function loadMemberStatusById(memberId, cacheMap = null) {
+  if (cacheMap && cacheMap.has(memberId)) {
+    return cacheMap.get(memberId);
+  }
+  const [rows] = await pool.query(
+    'SELECT * FROM v_member_access_status WHERE member_id = ? LIMIT 1',
+    [memberId]
+  );
+  const row = rows[0] || null;
+  if (cacheMap) cacheMap.set(memberId, row);
+  return row;
+}
+
+async function evaluateFaceProbe({
+  embedding,
+  liveness_score = 1.0,
+  candidates,
+  settings,
+  memberStatusCache,
+}) {
+  const livenessThreshold = Number(settings.liveness_threshold);
+  const matchThreshold = Number(settings.match_threshold);
+  const livenessVal = Number(liveness_score);
+
+  if (!Number.isFinite(livenessVal) || livenessVal < livenessThreshold) {
+    return {
+      allowed: false,
+      recognition_status: 'denied_spoof',
+      confidence_score: null,
+      liveness_score: Number.isFinite(livenessVal) ? livenessVal : 0,
+      reason: 'Suspicion d usurpation (visage non vivant)',
+      member: null,
+      logReason: 'Score anti-usurpation (liveness) insuffisant',
+    };
+  }
+
+  if (!Array.isArray(embedding) || embedding.length === 0) {
+    return {
+      allowed: false,
+      recognition_status: 'denied_unknown',
+      confidence_score: null,
+      liveness_score: livenessVal,
+      reason: 'Vecteur facial manquant',
+      member: null,
+      logReason: 'Vecteur facial manquant',
+    };
+  }
+
+  const normalizedProbe = normalizeVector(embedding);
+  const match = findBestMatch(normalizedProbe, candidates, matchThreshold);
+
+  if (!match.matched) {
+    return {
+      allowed: false,
+      recognition_status: 'denied_unknown',
+      confidence_score: Number(match.bestScore.toFixed(4)),
+      liveness_score: livenessVal,
+      reason: 'Visage non reconnu',
+      member: null,
+      logReason: 'Aucun membre correspondant au seuil configuré',
+    };
+  }
+
+  const memberRow = await loadMemberStatusById(match.bestMemberId, memberStatusCache);
+  const decision = evaluateMemberAccess(memberRow);
+
+  return {
+    allowed: decision.allowed,
+    recognition_status: decision.recognitionStatus,
+    confidence_score: Number(match.bestScore.toFixed(4)),
+    liveness_score: livenessVal,
+    reason: decision.reason,
+    member: memberRow,
+    logReason: decision.reason,
+  };
+}
+
+async function insertAccessLog({ kioskId, processingMs, outcome }) {
+  await pool.query(
+    `INSERT INTO access_logs (member_id, kiosk_id, recognition_status, confidence_score, liveness_score, processing_ms, reason)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [
+      outcome.member ? outcome.member.member_id : null,
+      kioskId,
+      outcome.recognition_status,
+      outcome.confidence_score,
+      outcome.liveness_score,
+      Number(processingMs) || 0,
+      outcome.logReason,
+    ]
+  );
+}
 
 /**
- * Identifies a captured facial embedding against enrolled members and logs the access attempt.
+ * Returns enrolled facial embeddings and member access statuses for fast local matching.
+ */
+router.get('/gallery', async (_req, res, next) => {
+  try {
+    const settings = await getSystemSettings();
+    const candidates = await loadActiveCandidates();
+    const parsedCandidates = candidates.map((c) => ({
+      member_id: c.member_id,
+      embedding_vector:
+        typeof c.embedding_vector === 'string'
+          ? JSON.parse(c.embedding_vector)
+          : c.embedding_vector,
+    }));
+
+    const [members] = await pool.query(
+      'SELECT * FROM v_member_access_status WHERE biometric_consent = 1'
+    );
+
+    res.json({
+      settings,
+      candidates: parsedCandidates,
+      members,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * Single-face identification (photo test / direct call). Always logs the attempt.
  */
 router.post('/identify', async (req, res, next) => {
   try {
@@ -22,96 +167,88 @@ router.post('/identify', async (req, res, next) => {
     } = req.body || {};
 
     const settings = await getSystemSettings();
-    const matchThreshold = Number(settings.match_threshold);
-    const livenessThreshold = Number(settings.liveness_threshold);
+    const kioskId = await resolveKioskId(kiosk_code);
 
-    // Resolve kiosk device if registered
-    const [kiosks] = await pool.query(
-      'SELECT id FROM kiosk_devices WHERE device_code = ? AND is_active = 1 LIMIT 1',
-      [kiosk_code]
-    );
-    const kioskId = kiosks.length > 0 ? kiosks[0].id : null;
-    if (kioskId) {
-      await pool.query('UPDATE kiosk_devices SET last_seen_at = NOW() WHERE id = ?', [kioskId]);
-    }
-
-    const livenessVal = Number(liveness_score);
-    if (!Number.isFinite(livenessVal) || livenessVal < livenessThreshold) {
-      await pool.query(
-        `INSERT INTO access_logs (member_id, kiosk_id, recognition_status, confidence_score, liveness_score, processing_ms, reason)
-         VALUES (NULL, ?, 'denied_spoof', NULL, ?, ?, ?)`,
-        [kioskId, Number.isFinite(livenessVal) ? livenessVal : 0, Number(processing_ms) || 0, 'Score anti-usurpation (liveness) insuffisant']
-      );
-      return res.json({
-        allowed: false,
-        recognition_status: 'denied_spoof',
-        confidence_score: null,
-        liveness_score: livenessVal,
-        reason: 'Suspicion d usurpation (visage non vivant)',
-        member: null,
-      });
-    }
-
-    if (!Array.isArray(embedding) || embedding.length === 0) {
+    if (
+      (!Array.isArray(embedding) || embedding.length === 0) &&
+      Number(liveness_score) >= Number(settings.liveness_threshold)
+    ) {
       return res.status(400).json({ error: 'Vecteur facial manquant' });
     }
 
-    const normalizedProbe = normalizeVector(embedding);
+    const candidates = await loadActiveCandidates();
+    const outcome = await evaluateFaceProbe({
+      embedding,
+      liveness_score,
+      candidates,
+      settings,
+    });
 
-    const [candidates] = await pool.query(
-      `SELECT fe.member_id, fe.embedding_vector
-       FROM face_embeddings fe
-       INNER JOIN members m ON m.id = fe.member_id
-       WHERE m.biometric_consent = 1`
-    );
+    await insertAccessLog({ kioskId, processingMs: processing_ms, outcome });
 
-    const match = findBestMatch(normalizedProbe, candidates, matchThreshold);
+    const { logReason: _ignored, ...publicOutcome } = outcome;
+    return res.json(publicOutcome);
+  } catch (err) {
+    return next(err);
+  }
+});
 
-    if (!match.matched) {
-      await pool.query(
-        `INSERT INTO access_logs (member_id, kiosk_id, recognition_status, confidence_score, liveness_score, processing_ms, reason)
-         VALUES (NULL, ?, 'denied_unknown', ?, ?, ?, ?)`,
-        [kioskId, match.bestScore, livenessVal, Number(processing_ms) || 0, 'Aucun membre correspondant au seuil configuré']
-      );
-      return res.json({
-        allowed: false,
-        recognition_status: 'denied_unknown',
-        confidence_score: Number(match.bestScore.toFixed(4)),
-        liveness_score: livenessVal,
-        reason: 'Visage non reconnu',
-        member: null,
+/**
+ * Multi-face batch identification for video / live webcam frames.
+ * Evaluates all detected faces simultaneously and throttles DB logging per member.
+ */
+router.post('/identify-batch', async (req, res, next) => {
+  try {
+    const {
+      faces = [],
+      processing_ms = 0,
+      kiosk_code = 'KIOSK-ENTREE-01',
+    } = req.body || {};
+
+    if (!Array.isArray(faces) || faces.length === 0) {
+      return res.json({ results: [] });
+    }
+
+    const settings = await getSystemSettings();
+    const cooldownMs = Number(settings.cooldown_ms || 3500);
+    const kioskId = await resolveKioskId(kiosk_code);
+    const candidates = await loadActiveCandidates();
+    const memberStatusCache = new Map();
+    const now = Date.now();
+    const results = [];
+
+    for (let i = 0; i < faces.length; i += 1) {
+      const faceInput = faces[i] || {};
+      const outcome = await evaluateFaceProbe({
+        embedding: faceInput.embedding,
+        liveness_score: faceInput.liveness_score ?? 1.0,
+        candidates,
+        settings,
+        memberStatusCache,
+      });
+
+      const logKey = outcome.member
+        ? `member:${outcome.member.member_id}`
+        : outcome.recognition_status;
+      const lastLoggedAt = lastLogTimestamps.get(logKey) || 0;
+      let logged = false;
+
+      if (now - lastLoggedAt >= cooldownMs) {
+        await insertAccessLog({ kioskId, processingMs: processing_ms, outcome });
+        lastLogTimestamps.set(logKey, now);
+        logged = true;
+      }
+
+      const { logReason: _ignored, ...publicOutcome } = outcome;
+      results.push({
+        faceIndex: i,
+        box: faceInput.box || null,
+        logged,
+        ...publicOutcome,
       });
     }
 
-    const [statusRows] = await pool.query(
-      'SELECT * FROM v_member_access_status WHERE member_id = ? LIMIT 1',
-      [match.bestMemberId]
-    );
-    const memberRow = statusRows[0] || null;
-    const decision = evaluateMemberAccess(memberRow);
-
-    await pool.query(
-      `INSERT INTO access_logs (member_id, kiosk_id, recognition_status, confidence_score, liveness_score, processing_ms, reason)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [
-        match.bestMemberId,
-        kioskId,
-        decision.recognitionStatus,
-        match.bestScore,
-        livenessVal,
-        Number(processing_ms) || 0,
-        decision.reason,
-      ]
-    );
-
-    return res.json({
-      allowed: decision.allowed,
-      recognition_status: decision.recognitionStatus,
-      confidence_score: Number(match.bestScore.toFixed(4)),
-      liveness_score: livenessVal,
-      reason: decision.reason,
-      member: memberRow,
-    });
+    return res.json({ results });
   } catch (err) {
     return next(err);
   }

@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { Camera, CameraOff, CheckCircle2, Play, ShieldAlert, XCircle } from 'lucide-react';
+import { Camera, CameraOff, CheckCircle2, Play, RefreshCw, ShieldAlert, XCircle } from 'lucide-react';
 import MediaSourceSelector from '../components/MediaSourceSelector.jsx';
 import { api } from '../services/api.js';
 import { OfflineFaceEngine } from '../services/faceEngine.js';
+import { matchFacesLocally } from '../services/localMatcher.js';
 
 export default function KioskPage() {
   const videoRef = useRef(null);
@@ -11,37 +12,60 @@ export default function KioskPage() {
   const engineRef = useRef(null);
   const streamRef = useRef(null);
   const objectUrlRef = useRef(null);
-  const loopTimerRef = useRef(null);
+  const rafRef = useRef(null);
+  const runningRef = useRef(false);
   const busyRef = useRef(false);
-  const lastIdentifyRef = useRef(0);
+  const galleryRef = useRef({ candidates: [], memberMap: new Map(), settings: {} });
+  const localLogCooldownRef = useRef(new Map());
 
   const [sourceMode, setSourceMode] = useState('photo');
   const [fileName, setFileName] = useState('');
   const [mediaUrl, setMediaUrl] = useState('');
   const [streamActive, setStreamActive] = useState(false);
   const [engineStatus, setEngineStatus] = useState('Prêt (hors ligne)');
+  const [galleryCount, setGalleryCount] = useState(0);
   const [settings, setSettings] = useState({
     target_fps: 6,
     capture_resolution: '720p',
     cooldown_ms: 3500,
     liveness_threshold: 0.5,
+    match_threshold: 0.62,
   });
   const [metrics, setMetrics] = useState({
     backend: 'wasm',
     processingMs: 0,
+    facesCount: 0,
     liveness: null,
-    faceScore: null,
   });
+  const [frameResults, setFrameResults] = useState([]);
   const [decision, setDecision] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
 
-  useEffect(() => {
-    api
-      .getSettings()
-      .then((res) => setSettings((prev) => ({ ...prev, ...res.settings })))
-      .catch(() => {});
+  async function syncGallery() {
+    try {
+      const data = await api.getGallery();
+      const memberMap = new Map();
+      for (const m of data.members || []) {
+        memberMap.set(m.member_id, m);
+      }
+      const nextSettings = { ...settings, ...(data.settings || {}) };
+      galleryRef.current = {
+        candidates: data.candidates || [],
+        memberMap,
+        settings: nextSettings,
+      };
+      setSettings(nextSettings);
+      setGalleryCount((data.candidates || []).length);
+    } catch {
+      // Conservation du cache local si l'API est temporairement indisponible
+    }
+  }
 
+  useEffect(() => {
+    syncGallery();
+    const refreshTimer = setInterval(syncGallery, 30000);
     return () => {
+      clearInterval(refreshTimer);
       stopAll();
     };
   }, []);
@@ -54,9 +78,10 @@ export default function KioskPage() {
   }
 
   function stopStreamLoop() {
-    if (loopTimerRef.current) {
-      clearInterval(loopTimerRef.current);
-      loopTimerRef.current = null;
+    runningRef.current = false;
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
     }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
@@ -78,6 +103,7 @@ export default function KioskPage() {
     }
     setMediaUrl('');
     setFileName('');
+    setFrameResults([]);
     setEngineStatus('Prêt (hors ligne)');
   }
 
@@ -85,7 +111,7 @@ export default function KioskPage() {
     stopAll();
     setDecision(null);
     setErrorMsg('');
-    setMetrics((m) => ({ ...m, processingMs: 0, liveness: null, faceScore: null }));
+    setMetrics((m) => ({ ...m, processingMs: 0, facesCount: 0, liveness: null }));
     setSourceMode(nextMode);
   }
 
@@ -108,10 +134,11 @@ export default function KioskPage() {
     setFileName(file.name);
     setMediaUrl(url);
     setDecision(null);
+    setFrameResults([]);
     setErrorMsg('');
   }
 
-  function drawOverlay(box, allowedState, sourceEl) {
+  function drawFacesOverlay(items, sourceEl) {
     const canvas = canvasRef.current;
     if (!canvas || !sourceEl) return;
 
@@ -123,44 +150,124 @@ export default function KioskPage() {
     const ctx = canvas.getContext('2d');
     ctx.clearRect(0, 0, w, h);
 
-    if (!box) return;
-    const [bx, by, bw, bh] = box;
-    ctx.lineWidth = Math.max(3, Math.round(w / 220));
-    ctx.strokeStyle =
-      allowedState === true ? '#10b981' : allowedState === false ? '#ef4444' : '#38bdf8';
-    ctx.strokeRect(bx, by, bw, bh);
+    if (!items || items.length === 0) return;
+
+    const lineW = Math.max(2, Math.round(w / 240));
+    const fontSize = Math.max(13, Math.round(w / 48));
+    ctx.font = `600 ${fontSize}px system-ui, sans-serif`;
+
+    for (const item of items) {
+      if (!item.box) continue;
+      const [bx, by, bw, bh] = item.box;
+      const color = item.allowed
+        ? '#10b981'
+        : item.recognition_status === 'denied_unpaid'
+          ? '#f59e0b'
+          : '#ef4444';
+
+      ctx.lineWidth = lineW;
+      ctx.strokeStyle = color;
+      ctx.strokeRect(bx, by, bw, bh);
+
+      const scoreTxt =
+        item.confidence_score !== null && item.confidence_score !== undefined
+          ? ` ${Math.round(item.confidence_score * 100)}%`
+          : '';
+      const label = item.member
+        ? `${item.member.first_name} ${item.member.last_name}${scoreTxt}`
+        : item.recognition_status === 'denied_spoof'
+          ? `Spoof (${Math.round((item.liveness_score ?? 0) * 100)}%)`
+          : `Inconnu${scoreTxt}`;
+
+      const textMetrics = ctx.measureText(label);
+      const padX = 8;
+      const boxH = fontSize + 10;
+      const labelY = Math.max(0, by - boxH);
+
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.85)';
+      ctx.fillRect(bx, labelY, textMetrics.width + padX * 2, boxH);
+      ctx.fillStyle = color;
+      ctx.fillText(label, bx + padX, labelY + fontSize + 2);
+    }
+  }
+
+  function pickPrimaryDecision(results) {
+    if (!results || results.length === 0) return null;
+    const granted = results.find((r) => r.allowed);
+    if (granted) return granted;
+    const knownDenied = results.find((r) => r.member);
+    if (knownDenied) return knownDenied;
+    return results[0];
+  }
+
+  function dispatchBackgroundAuditLogs(matchedResults, processingMs) {
+    const cooldownMs = Number(galleryRef.current.settings?.cooldown_ms || 3500);
+    const now = Date.now();
+    const toPersist = [];
+
+    for (const r of matchedResults) {
+      if (!r.embedding && r.recognition_status !== 'denied_spoof') continue;
+      const key = r.member ? `member:${r.member.member_id}` : r.recognition_status;
+      const lastSent = localLogCooldownRef.current.get(key) || 0;
+      if (now - lastSent >= cooldownMs) {
+        localLogCooldownRef.current.set(key, now);
+        toPersist.push({
+          embedding: r.embedding,
+          liveness_score: r.liveness_score,
+          box: r.box,
+        });
+      }
+    }
+
+    if (toPersist.length > 0) {
+      api
+        .identifyBatch({
+          faces: toPersist,
+          processing_ms: processingMs,
+          kiosk_code: 'KIOSK-ENTREE-01',
+        })
+        .catch(() => {});
+    }
   }
 
   async function analyzeSinglePhoto() {
     if (!imageRef.current || !mediaUrl) return;
     setErrorMsg('');
     try {
+      await syncGallery();
       await ensureEngine();
       setEngineStatus('Analyse photo...');
-      const det = await engineRef.current.detectImageSource(imageRef.current);
+      const det = await engineRef.current.detectImageSource(imageRef.current, { maxWidth: 640 });
+      const faces = det.faces || [];
       setMetrics({
         backend: det.backend || 'wasm',
         processingMs: det.processingMs || 0,
-        liveness: det.faceFound ? det.combinedLiveness : null,
-        faceScore: det.faceFound ? det.score : null,
+        facesCount: faces.length,
+        liveness: faces[0] ? faces[0].combinedLiveness : null,
       });
 
-      if (!det.faceFound || !det.embedding) {
-        drawOverlay(null, null, imageRef.current);
+      if (faces.length === 0) {
+        drawFacesOverlay([], imageRef.current);
+        setFrameResults([]);
         setDecision(null);
         setErrorMsg('Aucun visage détecté sur cette photo.');
         setEngineStatus('Prêt');
         return;
       }
 
-      const result = await api.identifyFace({
-        embedding: det.embedding,
-        liveness_score: det.combinedLiveness,
+      const batchRes = await api.identifyBatch({
+        faces: faces.map((f) => ({
+          embedding: f.embedding,
+          liveness_score: f.combinedLiveness,
+          box: f.box,
+        })),
         processing_ms: det.processingMs,
         kiosk_code: 'KIOSK-ENTREE-01',
       });
-      setDecision(result);
-      drawOverlay(det.box, result.allowed, imageRef.current);
+      const results = batchRes.results || [];
+      setFrameResults(results);
+      setDecision(pickPrimaryDecision(results));
+      drawFacesOverlay(results, imageRef.current);
       setEngineStatus('Analyse photo terminée');
     } catch (err) {
       setErrorMsg(err.message);
@@ -171,6 +278,7 @@ export default function KioskPage() {
   async function startVideoOrWebcamLoop() {
     setErrorMsg('');
     try {
+      await syncGallery();
       await ensureEngine();
       const video = videoRef.current;
       if (!video) return;
@@ -199,18 +307,31 @@ export default function KioskPage() {
       }
 
       await video.play();
+      runningRef.current = true;
       setStreamActive(true);
       setEngineStatus(
-        sourceMode === 'video' ? 'Analyse vidéo locale active' : 'Analyse webcam temps réel active'
+        sourceMode === 'video' ? 'Analyse vidéo rapide active' : 'Analyse webcam rapide active'
       );
 
-      const intervalMs = Math.max(100, Math.round(1000 / Number(settings.target_fps || 6)));
-      loopTimerRef.current = setInterval(processVideoFrame, intervalMs);
+      scheduleNextFrame();
     } catch (err) {
       setErrorMsg(err.message || 'Impossible de démarrer le flux');
       setEngineStatus('Erreur');
       stopStreamLoop();
     }
+  }
+
+  function scheduleNextFrame() {
+    if (!runningRef.current) return;
+    rafRef.current = requestAnimationFrame(runFrameStep);
+  }
+
+  async function runFrameStep() {
+    if (!runningRef.current) return;
+    if (!busyRef.current) {
+      await processVideoFrame();
+    }
+    scheduleNextFrame();
   }
 
   async function processVideoFrame() {
@@ -221,36 +342,33 @@ export default function KioskPage() {
     busyRef.current = true;
 
     try {
-      const det = await engineRef.current.detectImageSource(video);
+      const det = await engineRef.current.detectImageSource(video, { maxWidth: 480 });
+      const faces = det.faces || [];
       setMetrics({
         backend: det.backend || 'wasm',
         processingMs: det.processingMs || 0,
-        liveness: det.faceFound ? det.combinedLiveness : null,
-        faceScore: det.faceFound ? det.score : null,
+        facesCount: faces.length,
+        liveness: faces[0] ? faces[0].combinedLiveness : null,
       });
 
-      if (!det.faceFound) {
-        drawOverlay(null, null, video);
+      if (faces.length === 0) {
+        drawFacesOverlay([], video);
+        setFrameResults([]);
         return;
       }
 
-      drawOverlay(det.box, decision?.allowed ?? null, video);
+      // Matching local en mémoire (< 1 ms), affichage immédiat sans attendre le réseau
+      const matched = matchFacesLocally(faces, galleryRef.current);
+      setFrameResults(matched);
+      drawFacesOverlay(matched, video);
 
-      const now = Date.now();
-      if (now - lastIdentifyRef.current < Number(settings.cooldown_ms || 3500)) {
-        return;
+      const primary = pickPrimaryDecision(matched);
+      if (primary) {
+        setDecision(primary);
       }
-      if (!det.embedding || det.embedding.length === 0) return;
 
-      lastIdentifyRef.current = now;
-      const result = await api.identifyFace({
-        embedding: det.embedding,
-        liveness_score: det.combinedLiveness,
-        processing_ms: det.processingMs,
-        kiosk_code: 'KIOSK-ENTREE-01',
-      });
-      setDecision(result);
-      drawOverlay(det.box, result.allowed, video);
+      // Journalisation MySQL non bloquante en arrière-plan
+      dispatchBackgroundAuditLogs(matched, det.processingMs);
     } catch (err) {
       setErrorMsg(err.message);
     } finally {
@@ -315,6 +433,7 @@ export default function KioskPage() {
           <div className="video-overlay-metrics">
             <span className="metric-chip">Moteur : {metrics.backend.toUpperCase()}</span>
             <span className="metric-chip">Latence : {metrics.processingMs} ms</span>
+            <span className="metric-chip">Visages : {metrics.facesCount}</span>
             <span className="metric-chip">
               Liveness : {metrics.liveness !== null ? `${Math.round(metrics.liveness * 100)}%` : '—'}
             </span>
@@ -357,26 +476,45 @@ export default function KioskPage() {
             </div>
           </div>
         )}
+
+        {frameResults.length > 1 && (
+          <div className="captures-strip">
+            {frameResults.map((r, i) => (
+              <div key={i} className="capture-chip">
+                Visage #{i + 1} :{' '}
+                {r.member ? `${r.member.first_name} ${r.member.last_name}` : r.recognition_status} (
+                {r.confidence_score !== null ? `${Math.round(r.confidence_score * 100)}%` : '—'})
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="card">
         <div className="card-title">
           <span>Paramètres d exécution offline</span>
-          <span className="tag ok">{engineStatus}</span>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            style={{ padding: '4px 10px', fontSize: '0.78rem' }}
+            onClick={syncGallery}
+          >
+            <RefreshCw size={13} /> Sync ({galleryCount} vecteurs)
+          </button>
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12, fontSize: '0.9rem' }}>
-          <div className="pill">Source active : {sourceMode.toUpperCase()}</div>
-          <div className="pill">Modèles : /public/models/ (100 % local)</div>
-          <div className="pill">Binaires Wasm : /public/wasm/ (SIMD CPU)</div>
-          <div className="pill">Résolution cible : {settings.capture_resolution}</div>
-          <div className="pill">Cadence analyse : {settings.target_fps} FPS</div>
+          <div className="pill">État : {engineStatus}</div>
+          <div className="pill">Source active : {sourceMode.toUpperCase()} (vitesse 1x)</div>
+          <div className="pill">Pipeline rapide : 480px + matching mémoire &lt; 1 ms</div>
+          <div className="pill">Détection simultanée : jusqu à 10 visages / frame</div>
+          <div className="pill">Seuil similarité : {settings.match_threshold}</div>
           <div className="pill">Seuil Liveness : {settings.liveness_threshold}</div>
-          <div className="pill">Cooldown journalisation : {settings.cooldown_ms} ms</div>
+          <div className="pill">Cooldown journalisation / membre : {settings.cooldown_ms} ms</div>
         </div>
         <p style={{ color: 'var(--text-muted)', fontSize: '0.84rem', marginTop: 18 }}>
-          Protocole recommandé : commencez en mode <strong>Photo test</strong> pour vérifier les
-          scénarios déterministes, puis passez en <strong>Vidéo locale</strong> pour tester le flux
-          continu et le score Liveness réel avant la <strong>Webcam</strong>.
+          Note : si vous venez d enrôler un nouveau membre dans l onglet <strong>Enrôlement</strong>,
+          cliquez sur <strong>Sync</strong> (ou relancez la borne) pour charger immédiatement son
+          vecteur dans le cache rapide.
         </p>
       </div>
     </div>

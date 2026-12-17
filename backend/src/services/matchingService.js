@@ -87,6 +87,7 @@ export function findBestMatch(probeVector, candidates, matchThreshold = 0.62) {
       matched: false,
       bestMemberId: null,
       bestScore: Math.max(0, bestScore),
+      topMemberId: bestCandidate ? bestCandidate.member_id : null,
       candidate: null,
     };
   }
@@ -95,6 +96,7 @@ export function findBestMatch(probeVector, candidates, matchThreshold = 0.62) {
     matched: true,
     bestMemberId: bestCandidate.member_id,
     bestScore,
+    topMemberId: bestCandidate.member_id,
     candidate: bestCandidate,
   };
 }

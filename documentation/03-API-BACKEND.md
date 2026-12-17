@@ -28,6 +28,7 @@ CORS_ORIGIN=http://localhost:5173
 | `DELETE` | `/api/members/:id` | Supprime un membre et ses vecteurs associés (`ON DELETE CASCADE`). |
 | `POST` | `/api/members/:id/embeddings` | Normalise (L2), hache (SHA-256) et enregistre 1..N vecteurs si `biometric_consent = 1`. |
 | `POST` | `/api/access/identify` | Vérifie le score *liveness*, recherche le meilleur match cosinus, évalue l'abonnement et journalise dans `access_logs`. |
+| `POST` | `/api/access/identify-batch` | Identifie simultanément jusqu'à 10 visages d'une même frame avec cooldown de journalisation par membre. |
 | `GET` | `/api/access/logs` | Retourne l'historique des passages (filtrable par `status` et `limit`). |
 | `GET` | `/api/dashboard/stats` | Statistiques globales, compteurs du jour et liste des alertes impayés/expirés. |
 | `GET` / `PUT` | `/api/settings` | Lecture et mise à jour des seuils stockés dans `system_settings`. |
